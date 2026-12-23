@@ -1,0 +1,155 @@
+#!/usr/bin/python3
+"""Inspect the ROBIT plan, approach the first pose, or execute one plan."""
+import argparse
+import math
+from pathlib import Path
+import runpy
+import time
+
+from ament_index_python.packages import get_package_prefix
+from dynamixel_hardware_msgs.msg import DynamixelControlMsgs, DynamixelMsgs, MotorTelemetry
+import rclpy
+from rclpy.qos import QoSProfile, ReliabilityPolicy
+
+IDS = list(range(10, 23))
+MAPPING = [(side + '_' + axis + '_joint', sign)
+           for axis, signs in [('hip_roll', (1, 1)), ('hip_yaw', (-1, 1)),
+                               ('hip_pitch', (1, -1)), ('knee_pitch', (1, -1)),
+                               ('ankle_pitch', (-1, 1)), ('ankle_roll', (1, 1))]
+           for side, sign in zip(('left', 'right'), signs)] + [('waist_yaw_joint', 1)]
+CONTROL = '/dynamixel_control'
+
+
+def targets():
+    preview = Path(get_package_prefix('ik_walk')) / 'lib/ik_walk/placo_preview'
+    names, samples = runpy.run_path(str(preview))['compute']()
+    indices = [(names.index(name), sign) for name, sign in MAPPING]
+    return [[row[index] * sign for index, sign in indices] for row in samples]
+
+
+def play_plan(plan, feedback, check_tracking, send):
+    # Placo samples at 5 ms, the driver writes the latest command at 10 ms.
+    indices = list(range(0, len(plan), 2))
+    if indices[-1] != len(plan) - 1:
+        indices.append(len(plan) - 1)
+    origin = time.monotonic()
+    previous = plan[0]
+    for index in indices:
+        deadline = origin + index * 0.005
+        time.sleep(max(0.0, deadline - time.monotonic()))
+        actual = feedback()
+        check_tracking(actual, previous)
+        if time.monotonic() - deadline > 0.04:
+            raise RuntimeError('Walk timing overrun; ending command stream')
+        previous = plan[index]
+        send(previous, 1.4)
+
+    settled = 0
+    deadline = time.monotonic() + 3.0
+    while time.monotonic() < deadline:
+        actual = feedback()
+        check_tracking(actual, previous)
+        error = max(abs(a-b) for a, b in zip(actual, previous))
+        settled = settled + 1 if error < 0.03 else 0
+        if settled == 5:
+            print(f'Walk complete: {len(indices)} targets, final error {error:.4f} rad')
+            return
+        send(previous, 0.12)
+        time.sleep(0.01)
+    raise RuntimeError('Final pose verification timed out')
+
+
+def approach(node, plan, walk):
+    target = plan[0]
+    latest = []
+
+    def receive(msg):
+        latest[:] = [msg]
+
+    node.create_subscription(MotorTelemetry, '/motor_telemetry', receive,
+                             QoSProfile(depth=1, reliability=ReliabilityPolicy.BEST_EFFORT))
+
+    def feedback():
+        latest.clear()
+        deadline = time.monotonic() + 0.5
+        while not latest and time.monotonic() < deadline:
+            rclpy.spin_once(node, timeout_sec=0.05)
+        if not latest:
+            raise RuntimeError('No fresh motor telemetry (use status_every:=1)')
+        msg = latest[0]
+        age = node.get_clock().now().nanoseconds * 1e-9 - (
+            msg.header.stamp.sec + msg.header.stamp.nanosec * 1e-9)
+        if (list(msg.ids) != IDS or len(msg.position_rad) != len(IDS)
+                or len(msg.error_status) != len(IDS) or any(msg.error_status)
+                or not 0 <= age < 0.25 or not all(math.isfinite(x) for x in msg.position_rad)):
+            raise RuntimeError('Invalid motor IDs, status, timestamp or position')
+        return list(msg.position_rad)
+
+    time.sleep(0.8)  # DDS discovery
+    start = feedback()
+    for motor, pos, goal in zip(IDS, start, target):
+        print(f'ID {motor}: {pos:+.4f} -> {goal:+.4f} rad')
+    if node.count_publishers(CONTROL) or node.count_subscribers(CONTROL) != 1:
+        raise RuntimeError('Expected one driver and no other command publishers')
+    confirm = 'WALK' if walk else 'READY'
+    action = 'approach and walk one full plan' if walk else 'move to the initial pose'
+    if input(f'Type {confirm} to {action}: ').strip() != confirm:
+        return
+    publisher = node.create_publisher(DynamixelControlMsgs, CONTROL, 1)
+    def check_tracking(actual, expected):
+        if (node.count_publishers(CONTROL) != 1 or publisher.get_subscription_count() != 1
+                or max(abs(a-b) for a, b in zip(actual, expected)) > 0.08):
+            raise RuntimeError('Command graph changed or tracking error exceeded 0.08 rad')
+
+    def send(positions, velocity):
+        publisher.publish(DynamixelControlMsgs(motor_control=[
+            DynamixelMsgs(goal_position=x, profile_velocity=velocity, profile_acceleration=1.0)
+            for x in positions]))
+
+    start = feedback()
+    duration = max(1.0, max(abs(a-b) for a, b in zip(start, target)) / 0.10)
+    origin = time.monotonic()
+    previous = start
+    settled = 0
+    while rclpy.ok():
+        actual = feedback()
+        check_tracking(actual, previous)
+        elapsed = time.monotonic() - origin
+        if elapsed > duration + 4:
+            raise RuntimeError('Pose verification timed out')
+        fraction = min(1.0, elapsed / duration)
+        previous = [a + fraction * (b-a) for a, b in zip(start, target)]
+        send(previous, 0.12)
+        error = max(abs(a-b) for a, b in zip(actual, target))
+        settled = settled + 1 if fraction == 1 and error < 0.03 else 0
+        if settled >= 5:
+            print(f'Initial pose reached. Maximum measured error {error:.4f} rad.')
+            if walk:
+                play_plan(plan, feedback, check_tracking, send)
+            return
+        time.sleep(0.02)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--apply', action='store_true', help='approach target using driver feedback')
+    parser.add_argument('--walk', action='store_true', help='continue through the first full plan')
+    args = parser.parse_args()
+    plan = targets()
+    target = plan[0]
+    if args.walk:
+        print(f'One walk: {len(plan)} samples, {(len(plan)-1)*0.005:.3f} seconds')
+    for motor, (name, _), goal in zip(IDS, MAPPING, target):
+        print(f'{motor:2}  {name:25} {goal:+.6f} rad')
+    if args.apply:
+        rclpy.init()
+        node = rclpy.create_node('placo_ready_pose')
+        try:
+            approach(node, plan, args.walk)
+        finally:
+            node.destroy_node()
+            rclpy.try_shutdown()
+
+
+if __name__ == '__main__':
+    main()
